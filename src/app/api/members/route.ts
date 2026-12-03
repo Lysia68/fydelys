@@ -173,15 +173,27 @@ export async function PATCH(request: NextRequest) {
   let newCredits: number | undefined
   let newCreditsTotal: number | undefined
 
-  // Abonnement assigné/changé : journaliser + créditer (carnet / séance / once)
-  if (isSubChange && updates.subscription_id && member?.studio_id) {
+  // Formule facturée : celle qu'on assigne, ou — renouvellement — celle que le
+  // membre a déjà. Calculée ici car elle décide À LA FOIS du crédit et du paiement.
+  const billedSubId: string | null = updates.subscription_id !== undefined
+    ? (updates.subscription_id || null)
+    : (member?.subscription_id ?? null)
+
+  // Abonnement assigné/changé OU renouvelé (même formule + mode de paiement) :
+  // créditer (carnet / séance / once). Avant le 03/12/2026, seul le CHANGEMENT
+  // créditait : un renouvellement de la même carte enregistrait le paiement sans
+  // ajouter une seule séance (6 paiements en prod, dont 4 le 03/06 pour un même membre).
+  // Même condition que l'insert member_payments plus bas : pas de paiement sans
+  // séances, pas de séances sans paiement.
+  if (member?.studio_id && billedSubId && (isSubChange || payment_mode)) {
     try {
       const { data: sub } = await db.from("subscriptions")
         .select("name, price, period, credits")
-        .eq("id", updates.subscription_id).single()
+        .eq("id", billedSubId).single()
 
       if (sub) {
-        await logActivity(db, { memberId: id, studioId: member.studio_id, actorId, actorRole, action: "subscription_change", details: { from: oldSubId, to: updates.subscription_id, name: sub.name, price: sub.price } })
+        if (isSubChange)
+          await logActivity(db, { memberId: id, studioId: member.studio_id, actorId, actorRole, action: "subscription_change", details: { from: oldSubId, to: updates.subscription_id, name: sub.name, price: sub.price } })
         // Ajouter les crédits au membre si c'est un carnet/séance
         const CREDIT_PERIODS = ["séance", "carnet", "once"]
         if (CREDIT_PERIODS.includes(sub.period) && sub.credits && sub.credits > 0) {
@@ -202,9 +214,6 @@ export async function PATCH(request: NextRequest) {
   // Enregistrer le paiement dans member_payments — un seul insert serveur (service role).
   // À chaque changement d'abonnement OU dès qu'un mode de paiement est explicitement choisi
   // (renouvellement du même abonnement). NB : la table n'a PAS de colonne subscription_id.
-  const billedSubId: string | null = updates.subscription_id !== undefined
-    ? (updates.subscription_id || null)
-    : (member?.subscription_id ?? null)
   if (member?.studio_id && billedSubId && (isSubChange || payment_mode)) {
     try {
       const { data: sub } = await db.from("subscriptions").select("name, price").eq("id", billedSubId).single()
