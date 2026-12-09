@@ -819,12 +819,19 @@ function Members({ isMobile, onImpersonate, openMemberId, onMemberOpened }) {
               {actionBtn(<><IcoMail s={13} c={onImpersonate?"currentColor":"white"}/> Email</>, ()=>setModal({type:"email",member:m}), !onImpersonate)}
               {actionBtn(<>🔗 Renvoyer lien</>, async()=>{
                 try {
+                  // Le slug vient du contexte, pas du nom d'hote : sur fydelys.fr
+                  // (super-admin en vue studio), `hostname.split(".")[0]` donnait
+                  // « fydelys ». Pas de captcha ici : la route reconnait la
+                  // session de l'equipe (09/12/2026).
                   const res = await fetch("/api/send-magic-link", {
                     method:"POST", headers:{"Content-Type":"application/json"},
-                    body: JSON.stringify({ email: m.email, tenantSlug: window.location.hostname.split(".")[0] }),
+                    body: JSON.stringify({ email: m.email, tenantSlug: studioSlug }),
                   });
                   if (res.ok) showToast(`Lien de connexion envoyé à ${m.email}`);
-                  else showToast("Erreur lors de l'envoi", false);
+                  else {
+                    const { error } = await res.json().catch(() => ({}));
+                    showToast(error ? `Lien non envoyé : ${error}` : "Erreur lors de l'envoi", false);
+                  }
                 } catch { showToast("Erreur réseau", false); }
               })}
               {actionBtn(<><IcoTag2 s={13} c={C.textMid}/> Abonnement</>, ()=>setModal({type:"subscription",member:m}))}
