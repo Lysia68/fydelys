@@ -5,6 +5,7 @@ import { exigerRole, EQUIPE } from "@/lib/roles"
 import { checkPlanLimit } from "@/lib/plan-limits"
 import { rateLimit, getIP } from "@/lib/rate-limit"
 import { logActivity } from "@/lib/activity"
+import { envoyerLienConnexion } from "@/lib/lien-connexion"
 
 export const dynamic = "force-dynamic"
 
@@ -91,15 +92,14 @@ export async function POST(request: NextRequest) {
     try {
       const { data: studio } = await db.from("studios").select("slug, name").eq("id", studioId).single()
       if (studio?.slug) {
-        const origin = request.headers.get("origin") || `https://${studio.slug}.fydelys.fr`
-        // Appel interne à send-magic-link
-        const mlRes = await fetch(`${origin}/api/send-magic-link`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ email: payload.email, tenantSlug: studio.slug }),
-        })
-        if (!mlRes.ok) {
-          console.warn("[members POST] Magic link envoi échoué pour", payload.email)
+        // Appel DIRECT (09/12/2026). C'etait un `fetch` vers
+        // `${origin}/api/send-magic-link` : sans session ni jeton captcha,
+        // donc refuse des que Turnstile etait actif — et `origin` venait de
+        // l'en-tete de la requete. L'acces est deja controle plus haut
+        // (checkAuth + exigerRole EQUIPE).
+        const envoi = await envoyerLienConnexion({ email: payload.email, tenantSlug: studio.slug })
+        if (envoi.ok === false) {
+          console.warn("[members POST] Magic link envoi échoué pour", payload.email, `(${envoi.status} ${envoi.error})`)
         } else {
           console.log("[members POST] Magic link envoyé à", payload.email, "pour", studio.slug)
         }
