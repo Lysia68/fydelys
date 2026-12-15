@@ -5,6 +5,9 @@ import { checkAuth } from "@/lib/auth-check"
 
 beforeEach(() => {
   vi.clearAllMocks()
+  // clearAllMocks ne vide PAS les mockResolvedValueOnce : une réponse non
+  // consommée par un test déborderait sur le suivant.
+  mockDb._chain.single.mockReset()
   mockDb._chain.single.mockResolvedValue({ data: null, error: null })
   mockDb._chain.maybeSingle.mockResolvedValue({ data: null, error: null })
   mockDb.from.mockReturnValue(mockDb._chain)
@@ -130,6 +133,45 @@ describe("PATCH /api/members", () => {
     const res = await PATCH(req)
     const json = await res.json()
     expect(json.ok).toBe(true)
+  })
+})
+
+// ── Renouvellement de la même carte (03/12/2026) ─────────────────────────
+// Avant : seul un CHANGEMENT de formule créditait. Renouveler la même carte
+// depuis la fiche enregistrait le paiement sans ajouter une seule séance
+// (prod : 31/03 et 07/04, carnet de 10, aucun crédit).
+describe("PATCH /api/members — renouvellement de la même formule", () => {
+  const renouveler = async (body: any, facture = true) => {
+    // 1) membre courant : il a DÉJÀ la carte
+    mockDb._chain.single.mockResolvedValueOnce({ data: { studio_id: "studio-123", subscription_id: "sub-carte", credits: 3, credits_total: 20 }, error: null })
+    // 2) à 4) seulement si la requête facture : une réponse non consommée
+    // déborderait sur le test suivant
+    if (facture) {
+    // 2) formule facturée
+    mockDb._chain.single.mockResolvedValueOnce({ data: { name: "Carte 20", price: 260, period: "carnet", credits: 20 }, error: null })
+    // 3) solde avant ajout
+    mockDb._chain.single.mockResolvedValueOnce({ data: { credits: 3, credits_total: 20 }, error: null })
+    // 4) formule relue pour le paiement
+    mockDb._chain.single.mockResolvedValueOnce({ data: { name: "Carte 20", price: 260 }, error: null })
+    }
+    const { PATCH } = await import("@/app/api/members/route")
+    return PATCH(createMockRequest("https://fydelys.fr/api/members", { method: "PATCH", body }))
+  }
+
+  it("même formule + mode de paiement : séances ET total cumulés, paiement enregistré", async () => {
+    const res = await renouveler({ id: "member-123", subscription_id: "sub-carte", payment_mode: "Espèces" })
+    const json = await res.json()
+    expect(res.status).toBe(200)
+    expect(mockDb._chain.update).toHaveBeenCalledWith({ credits: 23, credits_total: 40 })
+    expect(json).toMatchObject({ credits: 23, credits_total: 40 })
+    expect(mockDb._chain.insert).toHaveBeenCalledWith(expect.objectContaining({ amount: 260, payment_type: "Espèces", member_id: "member-123" }))
+  })
+
+  it("même formule SANS mode de paiement : rien n'est crédité ni facturé", async () => {
+    const res = await renouveler({ id: "member-123", subscription_id: "sub-carte" }, false)
+    expect(res.status).toBe(200)
+    expect(mockDb._chain.update).not.toHaveBeenCalledWith(expect.objectContaining({ credits_total: expect.anything() }))
+    expect(mockDb._chain.insert).not.toHaveBeenCalled()
   })
 })
 

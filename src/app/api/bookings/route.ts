@@ -1,6 +1,6 @@
-import { NextRequest, NextResponse } from "next/server"
+import { NextRequest, NextResponse, after } from "next/server"
 import { createServiceSupabase } from "@/lib/supabase-server"
-import { sendEmail } from "@/lib/email"
+import { sendEmail, emailProviderConfigured } from "@/lib/email"
 import { rateLimit, getIP } from "@/lib/rate-limit"
 import { logActivity } from "@/lib/activity"
 import { checkAuth } from "@/lib/auth-check"
@@ -222,28 +222,37 @@ export async function POST(req: NextRequest) {
           const discIcon = disc?.icon || ""
           const sessDate = new Date(sessFull.session_date).toLocaleDateString("fr-FR", { weekday:"long", day:"numeric", month:"long" })
           const sessTime = sessFull.session_time?.slice(0, 5) || ""
-          sendEmail({
-            to: studioFull.email,
-            subject: `Cours complet — ${discName} ${sessDate} a ${sessTime}`,
-            html: buildFullSessionEmail({ studio: studioFull, sess: sessFull, sessDate, sessTime, discName, discIcon, spots, count: newCount || spots }),
-            fromName: studioFull.name,
+          // after() : voir plus bas, même raison que les confirmations.
+          after(async () => {
+            const r = await sendEmail({
+              to: studioFull.email,
+              subject: `Cours complet — ${discName} ${sessDate} a ${sessTime}`,
+              html: buildFullSessionEmail({ studio: studioFull, sess: sessFull, sessDate, sessTime, discName, discIcon, spots, count: newCount || spots }),
+              fromName: studioFull.name,
+            })
+            if (!r.ok) console.error("[bookings] email cours complet non envoyé:", r.error)
           })
         }
       }
     }
 
-    // Répondre immédiatement — notifications en arrière-plan (fire-and-forget)
-    const response = NextResponse.json({ ok: true, bookingId: booking.id, status })
-
-    // Notifications asynchrones (ne bloquent pas la réponse)
-    ;(async () => {
+    // Notifications APRÈS la réponse, par after() — jamais par une promesse
+    // lancée sans être attendue. Avant le 15/12/2026, c'était un
+    // `;(async () => {...})()` : une fois la réponse partie, Vercel gèle la
+    // fonction ; l'envoi ne reprenait que si une AUTRE requête réveillait la
+    // même instance (confirmations reçues 7 à 24 min après), et était perdu
+    // sinon — 43 confirmations pour 63 réservations du 28/11 au 14/12.
+    // after() (waitUntil) garde la fonction en vie jusqu'à la fin de l'envoi.
+    after(async () => {
       try {
         const [{ data: member }, { data: studio }] = await Promise.all([
           db.from("members").select("first_name, last_name, email, phone, sms_opt_in").eq("id", memberId).maybeSingle(),
           db.from("studios").select("id, name, slug, email, sms_enabled").eq("id", studioId).maybeSingle(),
         ])
 
-        if (process.env.SENDGRID_API_KEY && member?.email && studio) {
+        // Brevo OU SendGrid : tester SENDGRID_API_KEY seule coupait les
+        // confirmations dès que Brevo était le seul fournisseur configuré.
+        if (emailProviderConfigured() && member?.email && studio) {
           const disc = (sess as any).disciplines
           const discName = disc?.name || "Séance"
           const discIcon = disc?.icon || ""
@@ -271,14 +280,18 @@ export async function POST(req: NextRequest) {
             }))
           }
 
-          Promise.allSettled(emails)
+          const resultats = await Promise.allSettled(emails)
+          for (const r of resultats) {
+            const echec = r.status === "rejected" ? r.reason : (r.value?.ok ? null : r.value?.error)
+            if (echec) console.error("[bookings] email de réservation non envoyé:", echec)
+          }
         }
 
         // SMS réservé uniquement aux rappels de séance (cron/reminders)
       } catch (e: any) { console.error("[bookings] notification error:", e.message) }
-    })()
+    })
 
-    return response
+    return NextResponse.json({ ok: true, bookingId: booking.id, status })
   } catch (err: any) {
     console.error("POST /api/bookings error:", err?.message)
     return NextResponse.json({ error: err.message }, { status: 500 })
