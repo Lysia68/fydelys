@@ -35,6 +35,27 @@ describe("Middleware", () => {
     expect(location).toContain("slug=newstudio")
   })
 
+  // Geo-blocage (15/12/2026) : Vercel Cron appelle depuis ses serveurs, hors
+  // de France. Le 403 pays arretait TOUS les crons avant leur route (rappels,
+  // anniversaires, nettoyage) depuis debut avril, sans aucun journal.
+  it("geo-blocage : un cron appele de l'etranger passe (sa garde est CRON_SECRET)", async () => {
+    const { middleware } = await import("@/middleware")
+    for (const cron of ["reminders", "birthdays", "cleanup", "sms-reset"]) {
+      const req = createMockRequest(`https://fydelys.vercel.app/api/cron/${cron}`, {
+        headers: { host: "fydelys.vercel.app", "x-vercel-ip-country": "US", "user-agent": "vercel-cron/1.0" },
+      })
+      expect((await middleware(req)).status, cron).not.toBe(403)
+    }
+  })
+
+  it("geo-blocage : le reste reste ferme hors de France", async () => {
+    const { middleware } = await import("@/middleware")
+    const req = createMockRequest("https://fydelys.fr/api/bookings", {
+      headers: { host: "fydelys.fr", "x-vercel-ip-country": "US", "user-agent": "Mozilla/5.0" },
+    })
+    expect((await middleware(req)).status).toBe(403)
+  })
+
   it("allows public pages without auth", async () => {
     const { middleware } = await import("@/middleware")
     const req = createMockRequest("https://fydelys.fr/login", {

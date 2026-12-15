@@ -11,7 +11,13 @@ export async function middleware(request: NextRequest) {
   const ua = request.headers.get("user-agent") || ""
   const isBot = /bot|crawl|spider|slurp|googlebot|google-inspectiontool|google-structured-data-testing-tool|google-xrawler|storebot-google|lighthouse|pagespeed|chrome-lighthouse|adsbot-google|mediapartners-google|feedfetcher-google|apis-google|bingbot|bingpreview|msnbot|yandexbot|yandeximages|baiduspider|duckduckbot|facebookexternalhit|facebookcatalog|facebook|twitterbot|linkedinbot|pinterest|whatsapp|telegrambot|applebot|semrushbot|ahrefsbot|dotbot|rogerbot|screaming frog|majestic|mj12bot|petalbot|bytespider|sogou|exabot|ia_archiver|archive\.org_bot|uptimerobot|sitebulb|seokicks|sistrix|seobility|dataforseo|serpstat|gtmetrix|pingdom|uptimerobot/i.test(ua)
   const ALLOWED_COUNTRIES = ["FR", "BE", "CH", "LU", "MC", "DE", ""] // France + voisins + vide (localhost/dev)
-  if (country && !ALLOWED_COUNTRIES.includes(country) && !isBot && !pathname.startsWith("/_next") && !pathname.startsWith("/api/stripe") && !pathname.startsWith("/google") && !pathname.startsWith("/robots.txt") && !pathname.startsWith("/sitemap")) {
+  // /api/cron : appelé par Vercel Cron depuis SES serveurs (hors de France).
+  // Sans cette exception, tous les crons recevaient ce 403 avant même leur
+  // route — rappels, anniversaires, nettoyage : arrêtés de début avril au
+  // 15/12/2026 sans une ligne de journal. Leur garde est CRON_SECRET
+  // (lib/cron-auth.ts), pas le pays.
+  const estCron = pathname.startsWith("/api/cron/")
+  if (country && !ALLOWED_COUNTRIES.includes(country) && !isBot && !estCron && !pathname.startsWith("/_next") && !pathname.startsWith("/api/stripe") && !pathname.startsWith("/google") && !pathname.startsWith("/robots.txt") && !pathname.startsWith("/sitemap")) {
     return new NextResponse("Accès restreint à la France et pays limitrophes.", { status: 403 })
   }
 
