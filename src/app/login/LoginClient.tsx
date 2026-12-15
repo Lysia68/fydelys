@@ -2,55 +2,96 @@
 import React, { useState, useEffect, useRef, useCallback } from "react"
 import { createClient } from "@/lib/supabase"
 import { messageErreurConnexion } from "@/lib/erreurs-connexion"
+import {
+  type EtatCaptcha, DELAI_CAPTCHA_MS, MSG_CAPTCHA_ECHEC,
+  etatInitialCaptcha, peutEnvoyer, messageCaptcha,
+} from "@/lib/captcha-login"
 
-// Cloudflare Turnstile CAPTCHA invisible
-function useTurnstile() {
-  const tokenRef = useRef<string>("")
+// Cloudflare Turnstile CAPTCHA invisible — etats et regles : lib/captcha-login.ts
+// `actif` : seulement sur le /login d'un studio, le seul a envoyer le jeton
+// (sur fydelys.fr, la connexion passe par signInWithOtp, sans captcha).
+function useTurnstile(actif: boolean) {
+  const cleDeSite = actif ? process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY : undefined
+  const [etat, setEtat] = useState<EtatCaptcha>(() => etatInitialCaptcha(cleDeSite))
+  const [jeton, setJeton] = useState("")
+  const jetonRef = useRef("")
   const widgetRef = useRef<string>("")
   const containerRef = useRef<HTMLDivElement>(null)
+  const delaiRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const poserJeton = useCallback((j: string) => { jetonRef.current = j; setJeton(j) }, [])
+
+  // Sans jeton au bout de DELAI_CAPTCHA_MS : echec affiche. Un jeton qui
+  // arrive plus tard remet l'etat a « pret ».
+  const armerDelai = useCallback(() => {
+    if (delaiRef.current) clearTimeout(delaiRef.current)
+    delaiRef.current = setTimeout(() => {
+      if (!jetonRef.current) setEtat("echec")
+    }, DELAI_CAPTCHA_MS)
+  }, [])
 
   useEffect(() => {
-    const siteKey = process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY
-    if (!siteKey) return
+    if (!cleDeSite) return
+
+    const echec = () => { poserJeton(""); setEtat("echec") }
 
     // Charger le script Turnstile
-    if (!document.getElementById("cf-turnstile-script")) {
-      const s = document.createElement("script")
-      s.id = "cf-turnstile-script"
-      s.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"
-      s.async = true
-      document.head.appendChild(s)
+    let script = document.getElementById("cf-turnstile-script") as HTMLScriptElement | null
+    if (!script) {
+      script = document.createElement("script")
+      script.id = "cf-turnstile-script"
+      script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"
+      script.async = true
+      document.head.appendChild(script)
     }
+    // Bloqueur, reseau filtre, DNS : le script ne viendra jamais.
+    script.addEventListener("error", echec)
 
     const init = () => {
       if (!containerRef.current || !(window as any).turnstile) return
       if (widgetRef.current) return // déjà initialisé
-      widgetRef.current = (window as any).turnstile.render(containerRef.current, {
-        sitekey: siteKey,
-        callback: (token: string) => { tokenRef.current = token },
-        "expired-callback": () => { tokenRef.current = "" },
-        size: "invisible",
-      })
+      try {
+        widgetRef.current = (window as any).turnstile.render(containerRef.current, {
+          sitekey: cleDeSite,
+          callback: (token: string) => { poserJeton(token); setEtat("pret") },
+          // Expire (~5 min) : Turnstile en redemande un seul ; en attendant,
+          // pas d'envoi possible.
+          "expired-callback": () => { poserJeton(""); setEtat("chargement"); armerDelai() },
+          "error-callback": echec,
+          "timeout-callback": echec,
+          size: "invisible",
+        })
+      } catch {
+        echec()
+      }
     }
 
+    armerDelai()
     // Attendre que le script soit chargé
     const interval = setInterval(() => {
       if ((window as any).turnstile) { init(); clearInterval(interval) }
     }, 200)
-    const timeout = setTimeout(() => clearInterval(interval), 10000)
+    const timeout = setTimeout(() => clearInterval(interval), DELAI_CAPTCHA_MS)
 
-    return () => { clearInterval(interval); clearTimeout(timeout) }
-  }, [])
-
-  const getToken = useCallback(() => tokenRef.current, [])
-  const reset = useCallback(() => {
-    tokenRef.current = ""
-    if (widgetRef.current && (window as any).turnstile) {
-      (window as any).turnstile.reset(widgetRef.current)
+    return () => {
+      clearInterval(interval); clearTimeout(timeout)
+      if (delaiRef.current) clearTimeout(delaiRef.current)
+      script?.removeEventListener("error", echec)
     }
-  }, [])
+  }, [cleDeSite, poserJeton, armerDelai])
 
-  return { containerRef, getToken, reset }
+  /** Un jeton Turnstile ne sert qu'une fois : on en redemande un apres chaque envoi. */
+  const reset = useCallback(() => {
+    if (!cleDeSite) return
+    poserJeton("")
+    setEtat("chargement")
+    armerDelai()
+    if (widgetRef.current && (window as any).turnstile) {
+      try { (window as any).turnstile.reset(widgetRef.current) } catch { setEtat("echec") }
+    }
+  }, [cleDeSite, poserJeton, armerDelai])
+
+  return { containerRef, etat, jeton, reset }
 }
 
 function FleurDeLys({ size = 46 }: { size?: number }) {
@@ -273,7 +314,9 @@ export default function LoginPage({
   const [sent, setSent]         = useState(false)
   const [error, setError]       = useState<string|null>(null)
   const [focused, setFocused]   = useState(false)
-  const turnstile = useTurnstile()
+  const turnstile = useTurnstile(!!slug)
+  const captchaOk = peutEnvoyer(turnstile.etat, turnstile.jeton)
+  const msgCaptcha = messageCaptcha(turnstile.etat)
   const [reg, setReg] = useState({
     studioName:"", slug:"", city:"", zip:"", address:"",
     type:"Yoga", firstName:"", lastName:"", email:"", phone:"",
@@ -352,6 +395,12 @@ export default function LoginPage({
       setError("Veuillez patienter quelques secondes avant de réessayer.")
       return
     }
+    // Pas de jeton captcha : AUCUNE requete (le bouton est deja desactive ;
+    // ceci couvre la touche Entree et les etats intermediaires).
+    if (slug && !captchaOk) {
+      setError(turnstile.etat === "echec" ? MSG_CAPTCHA_ECHEC : "Vérification de sécurité en cours, patientez un instant.")
+      return
+    }
     lastLoginAttempt.current = now
     setLoading(true); setError(null)
     // `slug` est une prop : le serveur le tient de `x-tenant-slug`. Il etait
@@ -364,7 +413,7 @@ export default function LoginPage({
         const res = await fetch("/api/send-magic-link", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ email, tenantSlug: slug, captchaToken: turnstile.getToken() }),
+          body: JSON.stringify({ email, tenantSlug: slug, captchaToken: turnstile.jeton || undefined }),
         })
         turnstile.reset()
         if (!res.ok) {
@@ -565,7 +614,12 @@ export default function LoginPage({
                     placeholder="vous@studio.com" required style={inp(focused)}/>
                 </div>
                 {error&&<div style={{background:"#FDF0EC",border:"1px solid #EFC8BC",borderRadius:9,padding:"9px 13px",marginBottom:12,fontSize:13,color:"#A85030"}}>⚠ {error}</div>}
-                <button type="submit" disabled={loading||!email} style={{...btn(),opacity:loading||!email?.includes("@")?0.5:1}}>
+                {/* Etat du captcha (sous-domaine de studio seulement). En echec,
+                    meme encadre qu'une erreur, sauf si cette erreur le dit deja. */}
+                {slug && msgCaptcha && msgCaptcha !== error && (turnstile.etat === "echec"
+                  ? <div role="alert" data-captcha="echec" style={{background:"#FDF0EC",border:"1px solid #EFC8BC",borderRadius:9,padding:"9px 13px",marginBottom:12,fontSize:13,color:"#A85030"}}>⚠ {msgCaptcha}</div>
+                  : <p data-captcha="attente" style={{fontSize:12,color:C.sub,margin:"0 0 10px",textAlign:"center"}}>{msgCaptcha}</p>)}
+                <button type="submit" disabled={loading||!email||(!!slug&&!captchaOk)} style={{...btn(),opacity:loading||!email?.includes("@")||(!!slug&&!captchaOk)?0.5:1}}>
                   {loading?"Envoi…":"Recevoir le lien ✦"}
                 </button>
                 {ctx!=="superadmin" && (
