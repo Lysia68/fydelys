@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from "next/server"
+import { NextRequest, NextResponse, after } from "next/server"
 import { createServiceSupabase } from "@/lib/supabase-server"
 import { sendEmail, emailProviderConfigured } from "@/lib/email"
 import { sendSMS, smsConfirmation } from "@/lib/sms"
@@ -88,8 +88,18 @@ export async function POST(req: NextRequest) {
     // Promouvoir le 1er en waitlist
     const promoted = await promoteWaitlist(db, booking.session_id)
 
-    // Email d'annulation au membre + admin (fire-and-forget)
-    if (booking.member_id) sendCancellationEmails(db, booking.session_id, booking.member_id, par).catch(() => {})
+    // Email d'annulation au membre + admin, APRÈS la réponse, par after().
+    // Avant le 15/12/2026 : promesse lancée sans être attendue (et erreurs
+    // avalées par .catch(() => {})). Vercel gèle la fonction dès la réponse
+    // partie : l'email n'était envoyé que si une autre requête réveillait
+    // l'instance, et perdu sinon (5 annulations sur 12 sans email, 30/11 → 15/12).
+    const memberIdAnnule = booking.member_id
+    if (memberIdAnnule) {
+      after(async () => {
+        try { await sendCancellationEmails(db, booking.session_id, memberIdAnnule, par) }
+        catch (e: any) { console.error("[cancel] emails d'annulation:", e?.message) }
+      })
+    }
 
     return NextResponse.json({ ok: true, promoted: promoted?.memberName || null })
   } catch (err: any) {
@@ -229,24 +239,27 @@ async function sendCancellationEmails(db: any, sessionId: string, memberId: stri
   const memberName = `${member.first_name || ""} ${member.last_name || ""}`.trim()
   const initiator = cancelledBy === "admin" ? "le studio" : memberName
 
+  // Un envoi refusé par le fournisseur est journalisé, jamais avalé.
+  const verifier = (r: any, qui: string) => { if (r && !r.ok) console.error(`[cancel] email d'annulation (${qui}) non envoyé:`, r.error) }
+
   // Email au membre
   if (member.email) {
-    await sendEmail({
+    verifier(await sendEmail({
       to: member.email,
       subject: `Annulation — ${discName} ${sessDate} chez ${studio.name}`,
       html: buildCancellationEmail({ studio, discName, discIcon, sessDate, sessTime, teacher: sess.teacher, memberName, cancelledBy, isMember: true }),
       fromName: studio.name,
-    })
+    }), "adhérent")
   }
 
   // Email à l'admin
   if (studio.email) {
-    await sendEmail({
+    verifier(await sendEmail({
       to: studio.email,
       subject: `Annulation — ${memberName} · ${discName} ${sessDate}`,
       html: buildCancellationEmail({ studio, discName, discIcon, sessDate, sessTime, teacher: sess.teacher, memberName, cancelledBy, isMember: false }),
       fromName: studio.name,
-    })
+    }), "studio")
   }
 }
 

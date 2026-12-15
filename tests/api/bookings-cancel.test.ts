@@ -7,8 +7,10 @@ import { checkAuth } from "@/lib/auth-check"
 // Avant le 15/11/2026 : tout compte connecte annulait n'importe quelle
 // reservation, de n'importe quel studio, par son id.
 
+const { after, sendEmail } = vi.hoisted(() => ({ after: vi.fn(), sendEmail: vi.fn() }))
+vi.mock("next/server", async (importOriginal) => ({ ...(await importOriginal<any>()), after }))
 vi.mock("@/lib/activity", () => ({ logActivity: vi.fn() }))
-vi.mock("@/lib/email", () => ({ sendEmail: vi.fn(), emailProviderConfigured: () => false }))
+vi.mock("@/lib/email", () => ({ sendEmail, emailProviderConfigured: () => false }))
 
 // Reservation d'Alice (fiche membre m-alice), seance du studio-123.
 const RESA = { id: "bk1", session_id: "sess1", member_id: "m-alice", status: "confirmed", attended: null,
@@ -17,6 +19,7 @@ const RESA = { id: "bk1", session_id: "sess1", member_id: "m-alice", status: "co
 let resa: any          // ce que renvoie la lecture de la reservation
 let moi: any           // fiche membre liee au compte adherent
 let majBookings: any[] // updates sur bookings
+let fiches: Record<string, any> // .single() des autres tables (emails d'annulation)
 
 function compte(role: string, studio_id: string, id = "u1") {
   vi.mocked(checkAuth).mockResolvedValueOnce({ user: { id }, profile: { role, studio_id }, studioId: studio_id } as any)
@@ -27,13 +30,15 @@ beforeEach(() => {
   resa = { ...RESA }
   moi = null
   majBookings = []
+  fiches = {}
+  sendEmail.mockResolvedValue({ ok: true })
   mockDb.from.mockImplementation((table: string) => {
     const c: any = {}
     ;["select", "eq", "neq", "is", "order", "limit", "in"].forEach(k => { c[k] = vi.fn(() => c) })
     // La reservation est servie par .single() ET .maybeSingle() : l'ancienne
     // route lisait par .single() — sans cela, rejouer les tests contre elle
     // echouerait sur un 404 du bouchon, pas sur l'annulation fautive.
-    c.single = vi.fn(() => Promise.resolve({ data: table === "bookings" ? resa : null, error: null }))
+    c.single = vi.fn(() => Promise.resolve({ data: table === "bookings" ? resa : (fiches[table] ?? null), error: null }))
     c.maybeSingle = vi.fn(() => Promise.resolve({
       data: table === "bookings" ? resa : table === "members" ? moi : null, error: null,
     }))
@@ -119,5 +124,48 @@ describe("cas legitimes", () => {
     const { json } = await annuler({ bookingId: "bk1" })
     expect(json.already).toBe(true)
     expect(annulee()).toBe(false)
+  })
+})
+
+// ── Emails d'annulation confiés à after() (15/12/2026) ───────────────────
+// Avant : promesse lancée sans être attendue, erreurs avalées. Gelée par
+// Vercel dès la réponse partie, l'email était souvent perdu (prod : 5
+// annulations sur 12 sans email, du 30/11 au 15/12).
+describe("emails d'annulation", () => {
+  beforeEach(() => {
+    fiches = {
+      members: { first_name: "Alice", last_name: "A", email: "alice@exemple.fr", studio_id: "studio-123" },
+      sessions: { session_date: "2026-12-15", session_time: "17:30:00", studio_id: "studio-123", spots: 10, disciplines: { name: "Yogalates" } },
+      studios: { name: "Studio", email: "studio@exemple.fr" },
+    }
+  })
+
+  it("rien n'est envoyé hors after() ; after() prévient l'adhérent et le studio", async () => {
+    compte("adherent", "studio-123"); moi = { id: "m-alice" }
+    const { res } = await annuler({ sessionId: "sess1", memberId: "m-alice" })
+    expect(res.status).toBe(200)
+    expect(after).toHaveBeenCalledTimes(1)
+    await new Promise(r => setTimeout(r, 0))
+    expect(sendEmail).not.toHaveBeenCalled()
+
+    await after.mock.calls[0][0]()
+    expect(sendEmail).toHaveBeenCalledWith(expect.objectContaining({ to: "alice@exemple.fr", subject: expect.stringContaining("Annulation") }))
+    expect(sendEmail).toHaveBeenCalledWith(expect.objectContaining({ to: "studio@exemple.fr", subject: expect.stringContaining("Annulation") }))
+  })
+
+  it("un envoi refusé par le fournisseur est journalisé, pas avalé", async () => {
+    sendEmail.mockResolvedValue({ ok: false, error: "Brevo 401" })
+    const err = vi.spyOn(console, "error").mockImplementation(() => {})
+    compte("admin", "studio-123")
+    await annuler({ bookingId: "bk1" })
+    await after.mock.calls[0][0]()
+    expect(err).toHaveBeenCalledWith("[cancel] email d'annulation (adhérent) non envoyé:", "Brevo 401")
+    err.mockRestore()
+  })
+
+  it("réservation d'invité (pas de fiche membre) : pas d'email", async () => {
+    compte("admin", "studio-123"); resa = { ...RESA, member_id: null, host_member_id: "m-alice", guest_name: "Invité" }
+    expect((await annuler({ bookingId: "bk1" })).res.status).toBe(200)
+    expect(after).not.toHaveBeenCalled()
   })
 })
